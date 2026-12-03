@@ -169,7 +169,7 @@ jobs:
           printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > "$ssh_dir/known_hosts"
           ssh -T -i "$ssh_dir/key" -o IdentitiesOnly=yes -o BatchMode=yes \
             -o StrictHostKeyChecking=yes -o "UserKnownHostsFile=$ssh_dir/known_hosts" \
-            -o ConnectTimeout=15 -o ServerAliveInterval=30 -o ServerAliveCountMax=3 \
+            -o ConnectTimeout=120 -o ServerAliveInterval=30 -o ServerAliveCountMax=10 \
             "root@$DEPLOY_HOST" "deploy-image $GITHUB_SHA" < "$RUNNER_TEMP/maggotdrop/maggotdrop-server.tar.gz"
       - name: Check the public endpoint
         shell: bash
