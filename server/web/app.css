@@ -41,9 +41,8 @@ h2 { margin: 0 0 16px; font-size: 1.12rem; }
   background: #fff;
 }
 .login { max-width: 400px; margin: 65px auto; }
-.login form { display: grid; gap: 12px; }
-button, input { font: inherit; }
-button, input::file-selector-button {
+button, input, select { font: inherit; }
+button, .button, input::file-selector-button {
   padding: 9px 14px;
   border: 1px solid transparent;
   border-radius: 7px;
@@ -51,6 +50,7 @@ button, input::file-selector-button {
   background: var(--accent);
   cursor: pointer;
 }
+.button { display: inline-block; text-decoration: none; }
 button:disabled { opacity: .55; cursor: default; }
 .quiet, input::file-selector-button {
   color: var(--accent);
@@ -58,7 +58,12 @@ button:disabled { opacity: .55; cursor: default; }
   border-color: #d4e8e1;
 }
 input::file-selector-button { margin-right: 12px; }
-input[type="password"] { width: 100%; padding: 9px; border: 1px solid #829798; border-radius: 7px; }
+input[type="text"], select {
+  padding: 9px;
+  border: 1px solid #829798;
+  border-radius: 7px;
+  max-width: 100%;
+}
 .upload, .section-header { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; }
 .section-header { justify-content: space-between; }
 .section-header h2 { margin: 0; }
@@ -76,7 +81,18 @@ li {
   border-top: 1px solid var(--line);
 }
 li span { font-weight: 650; overflow-wrap: anywhere; }
-li small { grid-column: 1; color: var(--muted); }
+li small { grid-column: 1; color: var(--muted); overflow-wrap: anywhere; }
 li a { grid-column: 2; grid-row: 1 / span 2; color: var(--accent); }
 #more { margin-top: 12px; }
+#token-panel {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 12px;
+  margin-top: 14px;
+  border-radius: 7px;
+  background: #edf6f3;
+}
+#access-token { flex: 1 1 220px; min-width: 0; }
 :focus-visible { outline: 2px solid #087967; outline-offset: 3px; }

@@ -47,6 +47,7 @@ impl Catalog {
 
 pub struct Store {
     files: PathBuf,
+    legacy_files: PathBuf,
     staging: PathBuf,
     expired: PathBuf,
     sequence_file: PathBuf,
@@ -65,11 +66,13 @@ impl Store {
             .write(true)
             .open(root.join(".lock"))?;
         lock.try_lock().context("cannot lock the data directory")?;
-        let files = root.join("files");
+        let legacy_files = root.join("files");
+        let files = root.join("device-files");
         let staging = root.join("staging");
         let expired = root.join("expired");
         let sequence_file = root.join(".sequence");
         fs::create_dir_all(&files)?;
+        fs::create_dir_all(&legacy_files)?;
         fs::create_dir_all(&staging)?;
         fs::create_dir_all(&expired)?;
         for entry in fs::read_dir(&staging)? {
@@ -93,7 +96,30 @@ impl Store {
             latest: recorded,
             ..Default::default()
         };
-        for entry in fs::read_dir(&files)? {
+        // Older server versions only read "files", including during a deployment rollback.
+        for (directory, routed) in [(&files, true), (&legacy_files, false)] {
+            Self::load_catalog(&mut catalog, directory, routed)?;
+        }
+        let latest = catalog.latest;
+        let (updates, _) = watch::channel(latest);
+        let store = Self {
+            files,
+            legacy_files,
+            staging,
+            expired,
+            sequence_file,
+            catalog: RwLock::new(catalog),
+            updates,
+            _lock: lock,
+        };
+        if latest > recorded {
+            store.persist_sequence(latest)?;
+        }
+        Ok(store)
+    }
+
+    fn load_catalog(catalog: &mut Catalog, directory: &Path, routed: bool) -> Result<()> {
+        for entry in fs::read_dir(directory)? {
             let entry = entry?;
             let Ok(id) = entry.file_name().to_string_lossy().parse::<Uuid>() else {
                 continue;
@@ -105,6 +131,8 @@ impl Store {
             ensure!(
                 file.id == id
                     && file.sequence > 0
+                    && file.sender_device_id.is_some() == routed
+                    && file.target_device_id.is_some() == routed
                     && file.download_url == download_path(id)
                     && !catalog.ordered.contains_key(&file.sequence)
                     && !catalog.ids.contains_key(&id)
@@ -119,28 +147,21 @@ impl Store {
                 .context("upload expiry is out of range")?;
             catalog.insert(file, expires_at);
         }
-        let latest = catalog.latest;
-        let (updates, _) = watch::channel(latest);
-        let store = Self {
-            files,
-            staging,
-            expired,
-            sequence_file,
-            catalog: RwLock::new(catalog),
-            updates,
-            _lock: lock,
-        };
-        if latest > recorded {
-            store.persist_sequence(latest)?;
-        }
-        Ok(store)
+        Ok(())
     }
 
     pub fn stage(&self) -> Result<TempDir> {
         Ok(Builder::new().prefix("upload-").tempdir_in(&self.staging)?)
     }
 
-    pub fn commit(&self, stage: TempDir, name: String, size: u64) -> Result<UploadedFile> {
+    pub fn commit(
+        &self,
+        stage: TempDir,
+        name: String,
+        size: u64,
+        sender: Uuid,
+        target: Uuid,
+    ) -> Result<UploadedFile> {
         let mut catalog = self.catalog.write().unwrap();
         let sequence = catalog
             .latest
@@ -155,6 +176,8 @@ impl Store {
             size,
             uploaded_at: uploaded_at.to_rfc3339(),
             download_url: download_path(id),
+            sender_device_id: Some(sender),
+            target_device_id: Some(target),
         };
         let mut metadata = File::create(stage.path().join(METADATA))?;
         let serialized = serde_json::to_vec(&file)?;
@@ -202,16 +225,21 @@ impl Store {
         let mut next = now + TimeDelta::minutes(1);
         for entry in self.catalog.read().unwrap().ordered.values() {
             if entry.expires_at <= now {
-                due.push(entry.file.id);
+                due.push((entry.file.id, entry.file.target_device_id.is_some()));
             } else {
                 next = next.min(entry.expires_at);
             }
         }
         let mut retry = false;
-        for id in due {
+        for (id, routed) in due {
             let name = id.to_string();
+            let directory = if routed {
+                &self.files
+            } else {
+                &self.legacy_files
+            };
             // Move first so an interrupted recursive delete cannot leave a broken upload on disk.
-            match tokio::fs::rename(self.files.join(&name), self.expired.join(&name)).await {
+            match tokio::fs::rename(directory.join(&name), self.expired.join(&name)).await {
                 Ok(()) => self.catalog.write().unwrap().remove(id),
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                     self.catalog.write().unwrap().remove(id);
@@ -245,7 +273,7 @@ impl Store {
         result
     }
 
-    pub fn list(&self, before: Option<u64>, count: usize) -> Vec<UploadedFile> {
+    pub fn list(&self, device: Uuid, before: Option<u64>, count: usize) -> Vec<UploadedFile> {
         use std::ops::Bound::{Excluded, Unbounded};
         let now = Utc::now();
         self.catalog
@@ -254,13 +282,31 @@ impl Store {
             .ordered
             .range((Unbounded, before.map_or(Unbounded, Excluded)))
             .rev()
-            .filter(|(_, entry)| entry.expires_at > now)
+            .filter(|(_, entry)| {
+                entry.expires_at > now
+                    && (entry.file.sender_device_id == Some(device)
+                        || entry.file.target_device_id == Some(device))
+            })
             .take(count)
             .map(|(_, entry)| entry.file.clone())
             .collect()
     }
 
-    pub fn after(&self, sequence: u64, count: usize) -> Vec<UploadedFile> {
+    pub fn latest_inbox(&self, device: Uuid) -> u64 {
+        let now = Utc::now();
+        self.catalog
+            .read()
+            .unwrap()
+            .ordered
+            .iter()
+            .rev()
+            .find(|(_, entry)| {
+                entry.expires_at > now && entry.file.target_device_id == Some(device)
+            })
+            .map_or(0, |(&sequence, _)| sequence)
+    }
+
+    pub fn after(&self, device: Uuid, sequence: u64, count: usize) -> Vec<UploadedFile> {
         use std::ops::Bound::{Excluded, Unbounded};
         let now = Utc::now();
         self.catalog
@@ -268,16 +314,18 @@ impl Store {
             .unwrap()
             .ordered
             .range((Excluded(sequence), Unbounded))
-            .filter(|(_, entry)| entry.expires_at > now)
+            .filter(|(_, entry)| {
+                entry.expires_at > now && entry.file.target_device_id == Some(device)
+            })
             .take(count)
             .map(|(_, entry)| entry.file.clone())
             .collect()
     }
 
-    pub fn get(&self, id: Uuid) -> Option<(UploadedFile, PathBuf)> {
+    pub fn get(&self, device: Uuid, id: Uuid) -> Option<(UploadedFile, PathBuf)> {
         let catalog = self.catalog.read().unwrap();
         let entry = catalog.ordered.get(catalog.ids.get(&id)?)?;
-        (entry.expires_at > Utc::now()).then(|| {
+        (entry.expires_at > Utc::now() && entry.file.target_device_id == Some(device)).then(|| {
             (
                 entry.file.clone(),
                 self.files.join(id.to_string()).join(PAYLOAD),

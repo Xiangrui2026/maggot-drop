@@ -8,11 +8,13 @@ rust-version.workspace = true
 anyhow.workspace = true
 axum = { version = "0.8", features = ["multipart", "ws"] }
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
+getrandom = "0.4"
 maggotdrop-protocol.workspace = true
+openidconnect = { version = "4.1", default-features = false, features = ["reqwest", "rustls-tls"] }
 percent-encoding = "2"
 serde.workspace = true
 serde_json.workspace = true
-subtle = "2"
+sha2 = "0.10"
 tempfile = "3"
 tokio.workspace = true
 tokio-util = { version = "0.7", features = ["io"] }

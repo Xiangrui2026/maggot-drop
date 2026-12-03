@@ -1,3 +1,6 @@
+mod auth;
+mod devices;
+mod iam;
 mod store;
 
 use std::{
@@ -8,25 +11,28 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
+use auth::Identity;
 use axum::{
-    Json, Router,
+    Extension, Json, Router,
     body::Body,
     extract::{
         DefaultBodyLimit, Multipart, Path, Query, Request, State, WebSocketUpgrade,
-        multipart::MultipartError,
+        multipart::{Field, MultipartError},
         ws::{Message, WebSocket},
     },
-    http::{HeaderMap, HeaderValue, Method, StatusCode, header},
+    http::{HeaderValue, StatusCode, header},
     middleware::{self, Next},
     response::{Html, IntoResponse, Response},
-    routing::{get, post},
+    routing::get,
 };
+use devices::Devices;
+use iam::Iam;
 use maggotdrop_protocol::{BUFFER_BYTES, EVENTS_PATH, Event, FILES_PATH, UploadedFile};
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use serde::{Deserialize, Serialize};
 use store::{PAYLOAD, Store};
-use subtle::ConstantTimeEq;
+use tempfile::TempDir;
 use tokio::{
     fs::File,
     io::{AsyncWriteExt, BufWriter},
@@ -38,24 +44,17 @@ use uuid::Uuid;
 
 const DEFAULT_MAX_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 const PAGE_SIZE: usize = 100;
-const COOKIE: &str = "maggotdrop_session";
-const WEB_REQUEST: &str = "x-maggotdrop-request";
 
 struct App {
     store: Store,
-    key: String,
-    web_token: String,
-    secure_cookie: bool,
+    devices: Devices,
+    iam: Iam,
     max_upload_bytes: u64,
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let key = env::var("MAGGOTDROP_KEY").context("set MAGGOTDROP_KEY")?;
-    ensure!(
-        !key.is_empty() && key.bytes().all(|byte| byte.is_ascii_graphic()),
-        "MAGGOTDROP_KEY must contain visible ASCII characters without spaces"
-    );
+    let iam = Iam::from_env()?;
     let bind: SocketAddr = env::var("MAGGOTDROP_BIND")
         .unwrap_or_else(|_| "127.0.0.1:3000".into())
         .parse()
@@ -76,9 +75,8 @@ async fn main() -> Result<()> {
     .context("upload limit out of range")?;
     let app = Arc::new(App {
         store: Store::open(&root).with_context(|| format!("opening {}", root.display()))?,
-        key,
-        web_token: Uuid::new_v4().simple().to_string(),
-        secure_cookie: env::var("MAGGOTDROP_SECURE_COOKIE").as_deref() == Ok("1"),
+        devices: Devices::open(&root)?,
+        iam,
         max_upload_bytes,
     });
     let expiring_app = app.clone();
@@ -93,7 +91,8 @@ async fn main() -> Result<()> {
         )
         .route("/api/files/{id}", get(download))
         .route(EVENTS_PATH, get(events))
-        .route_layer(middleware::from_fn_with_state(app.clone(), authorize));
+        .merge(auth::device_routes())
+        .route_layer(middleware::from_fn_with_state(app.clone(), auth::authorize));
     let router = Router::new()
         .route(
             "/",
@@ -117,9 +116,12 @@ async fn main() -> Result<()> {
                 )
             }),
         )
-        .route("/api/session", post(login).delete(logout))
+        .merge(auth::public_routes())
         .merge(protected)
-        .layer(middleware::from_fn(response_headers))
+        .layer(middleware::from_fn_with_state(
+            app.clone(),
+            response_headers,
+        ))
         .with_state(app);
 
     let listener = TcpListener::bind(bind)
@@ -130,75 +132,22 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-async fn response_headers(request: Request, next: Next) -> Response {
+async fn response_headers(State(app): State<Arc<App>>, request: Request, next: Next) -> Response {
     let mut response = next.run(request).await;
     let headers = response.headers_mut();
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    headers.insert(
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
     );
-    headers.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static(
-        "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
-    ));
+    if let Ok(policy) = HeaderValue::from_str(&app.iam.content_security_policy()) {
+        headers.insert(header::CONTENT_SECURITY_POLICY, policy);
+    }
     response
-}
-
-fn key_matches(headers: &HeaderMap, app: &App) -> bool {
-    headers
-        .get(header::AUTHORIZATION)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.split_once(' '))
-        .is_some_and(|(scheme, key)| scheme.eq_ignore_ascii_case("bearer") && equal(key, &app.key))
-}
-
-fn equal(left: &str, right: &str) -> bool {
-    bool::from(left.as_bytes().ct_eq(right.as_bytes()))
-}
-
-fn web_request(headers: &HeaderMap) -> bool {
-    headers.get(WEB_REQUEST).is_some_and(|value| value == "1")
-}
-
-async fn authorize(State(app): State<Arc<App>>, request: Request, next: Next) -> Response {
-    let headers = request.headers();
-    if key_matches(headers, &app) {
-        return next.run(request).await;
-    }
-    if request.uri().path() != EVENTS_PATH
-        && (matches!(*request.method(), Method::GET | Method::HEAD) || web_request(headers))
-        && headers
-            .get_all(header::COOKIE)
-            .iter()
-            .filter_map(|value| value.to_str().ok())
-            .flat_map(|value| value.split(';'))
-            .filter_map(|cookie| cookie.trim().split_once('='))
-            .any(|(name, value)| name == COOKIE && equal(value, &app.web_token))
-    {
-        return next.run(request).await;
-    }
-    (StatusCode::UNAUTHORIZED, "KEY required or invalid").into_response()
-}
-
-async fn login(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
-    if !key_matches(&headers, &app) {
-        return (StatusCode::UNAUTHORIZED, "KEY required or invalid").into_response();
-    }
-    session_cookie(&app, &app.web_token)
-}
-
-async fn logout(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
-    if !web_request(&headers) {
-        return StatusCode::FORBIDDEN.into_response();
-    }
-    session_cookie(&app, "")
-}
-
-fn session_cookie(app: &App, value: &str) -> Response {
-    let expiry = if value.is_empty() { "; Max-Age=0" } else { "" };
-    let secure = if app.secure_cookie { "; Secure" } else { "" };
-    let cookie = format!("{COOKIE}={value}; Path=/api; HttpOnly; SameSite=Strict{expiry}{secure}");
-    (StatusCode::NO_CONTENT, [(header::SET_COOKIE, cookie)]).into_response()
 }
 
 #[derive(Deserialize)]
@@ -212,8 +161,14 @@ struct FilePage {
     next_before: Option<u64>,
 }
 
-async fn list_files(State(app): State<Arc<App>>, Query(query): Query<PageQuery>) -> Json<FilePage> {
-    let mut files = app.store.list(query.before, PAGE_SIZE + 1);
+async fn list_files(
+    State(app): State<Arc<App>>,
+    Extension(identity): Extension<Identity>,
+    Query(query): Query<PageQuery>,
+) -> Json<FilePage> {
+    let mut files = app
+        .store
+        .list(identity.actor.device.id, query.before, PAGE_SIZE + 1);
     let next_before = if files.len() > PAGE_SIZE {
         files.pop();
         files.last().map(|file| file.sequence)
@@ -245,22 +200,50 @@ fn normalize_name(raw: &str) -> String {
 
 async fn upload(
     State(app): State<Arc<App>>,
+    Extension(identity): Extension<Identity>,
     mut form: Multipart,
 ) -> Result<impl IntoResponse, ApiError> {
-    let bad_form = || {
-        (
-            StatusCode::BAD_REQUEST,
-            "Send exactly one file in the 'file' field".into(),
-        )
-    };
-    let mut field = form
-        .next_field()
-        .await
-        .map_err(multipart_error)?
-        .ok_or_else(bad_form)?;
-    if field.name() != Some("file") {
-        return Err(bad_form());
+    let mut staged = None;
+    let mut target = None;
+    while let Some(mut field) = form.next_field().await.map_err(multipart_error)? {
+        match field.name() {
+            Some("file") if staged.is_none() => staged = Some(stage_file(&app, field).await?),
+            Some("target_device_id") if target.is_none() && field.file_name().is_none() => {
+                let mut value = Vec::with_capacity(36);
+                while let Some(chunk) = field.chunk().await.map_err(multipart_error)? {
+                    if chunk.len() > 36 - value.len() {
+                        return Err(bad_form());
+                    }
+                    value.extend_from_slice(&chunk);
+                }
+                let id = Uuid::try_parse_ascii(&value).map_err(|_| bad_form())?;
+                if !app.devices.belongs_to(id, identity.actor.owner) {
+                    return Err((StatusCode::NOT_FOUND, "Target device not found".into()));
+                }
+                target = Some(id);
+            }
+            _ => return Err(bad_form()),
+        }
     }
+    let (stage, name, size) = staged.ok_or_else(bad_form)?;
+    let target = target.ok_or_else(bad_form)?;
+    let sender = identity.actor.device.id;
+    let file =
+        tokio::task::spawn_blocking(move || app.store.commit(stage, name, size, sender, target))
+            .await
+            .map_err(internal)?
+            .map_err(internal)?;
+    Ok((StatusCode::CREATED, Json(file)))
+}
+
+fn bad_form() -> ApiError {
+    (
+        StatusCode::BAD_REQUEST,
+        "Send one 'file' and one 'target_device_id' field".into(),
+    )
+}
+
+async fn stage_file(app: &App, mut field: Field<'_>) -> Result<(TempDir, String, u64), ApiError> {
     let name = normalize_name(
         field
             .file_name()
@@ -286,23 +269,19 @@ async fn upload(
         }
         output.write_all(&chunk).await.map_err(internal)?;
     }
-    drop(field);
-    if form.next_field().await.map_err(multipart_error)?.is_some() {
-        return Err(bad_form());
-    }
     output.flush().await.map_err(internal)?;
     output.into_inner().sync_all().await.map_err(internal)?;
-    let file = tokio::task::spawn_blocking(move || app.store.commit(stage, name, size))
-        .await
-        .map_err(internal)?
-        .map_err(internal)?;
-    Ok((StatusCode::CREATED, Json(file)))
+    Ok((stage, name, size))
 }
 
-async fn download(State(app): State<Arc<App>>, Path(id): Path<Uuid>) -> Result<Response, ApiError> {
+async fn download(
+    State(app): State<Arc<App>>,
+    Extension(identity): Extension<Identity>,
+    Path(id): Path<Uuid>,
+) -> Result<Response, ApiError> {
     let (entry, path) = app
         .store
-        .get(id)
+        .get(identity.actor.device.id, id)
         .ok_or_else(|| (StatusCode::NOT_FOUND, "File not found".into()))?;
     let file = File::open(path).await.map_err(|error| {
         if error.kind() == std::io::ErrorKind::NotFound {
@@ -334,24 +313,27 @@ struct EventsQuery {
 
 async fn events(
     State(app): State<Arc<App>>,
+    Extension(identity): Extension<Identity>,
     Query(query): Query<EventsQuery>,
     upgrade: WebSocketUpgrade,
 ) -> Response {
     // Capture the baseline at handshake time, including uploads made before the socket task runs.
-    let mut updates = app.store.subscribe();
-    let latest = *updates.borrow_and_update();
-    let after = query.after.unwrap_or(latest).min(latest);
+    let updates = app.store.subscribe();
+    let after = query
+        .after
+        .unwrap_or_else(|| app.store.latest_inbox(identity.actor.device.id));
     upgrade
         .max_message_size(4096)
         .max_frame_size(4096)
         .write_buffer_size(0)
         .max_write_buffer_size(128 * 1024)
-        .on_upgrade(move |socket| event_stream(socket, app, updates, after))
+        .on_upgrade(move |socket| event_stream(socket, app, identity, updates, after))
 }
 
 async fn event_stream(
     mut socket: WebSocket,
     app: Arc<App>,
+    identity: Identity,
     mut updates: tokio::sync::watch::Receiver<u64>,
     mut cursor: u64,
 ) {
@@ -362,9 +344,18 @@ async fn event_stream(
     let mut heartbeat = interval(Duration::from_secs(20));
     let mut last_proof = Instant::now();
     loop {
+        if identity
+            .session
+            .as_deref()
+            .is_some_and(|token| app.iam.session(token).is_none())
+        {
+            return;
+        }
         let latest = *updates.borrow_and_update();
         if latest > cursor {
-            let batch = app.store.after(cursor, BATCH_SIZE);
+            let batch = app
+                .store
+                .after(identity.actor.device.id, cursor, BATCH_SIZE);
             let exhausted = batch.len() < BATCH_SIZE;
             for file in batch {
                 cursor = file.sequence;

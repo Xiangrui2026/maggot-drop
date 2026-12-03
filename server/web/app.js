@@ -4,8 +4,9 @@ const id = (name) => document.getElementById(name);
 const webRequest = { "X-MaggotDrop-Request": "1" };
 const loginPanel = id("login-panel");
 const workspace = id("workspace");
-const loginForm = id("login-form");
 const uploadForm = id("upload-form");
+const deviceForm = id("device-form");
+const target = id("target");
 const logout = id("logout");
 const refresh = id("refresh");
 const more = id("more");
@@ -15,6 +16,11 @@ const dates = new Intl.DateTimeFormat("zh-CN", { dateStyle: "medium", timeStyle:
 let before = null;
 let uploading = false;
 let loadingFiles = false;
+let refreshPending = false;
+let webDevice = null;
+let devices = new Map();
+let socket = null;
+let reconnectTimer;
 
 function showLogin(message = "") {
   workspace.hidden = true;
@@ -23,8 +29,18 @@ function showLogin(message = "") {
   id("initial-status").hidden = true;
   id("login-status").textContent = message;
   id("upload-status").textContent = "";
-  id("key").focus();
+  id("device-status").textContent = "";
+  id("devices").replaceChildren();
   list.replaceChildren();
+  hideToken();
+  webDevice = null;
+  devices.clear();
+  clearTimeout(reconnectTimer);
+  if (socket) {
+    socket.onclose = null;
+    socket.close();
+    socket = null;
+  }
 }
 
 function showWorkspace() {
@@ -34,30 +50,51 @@ function showWorkspace() {
   id("initial-status").hidden = true;
 }
 
-loginForm.addEventListener("submit", async (event) => {
-  event.preventDefault();
-  const field = id("key");
-  const submit = loginForm.querySelector("button");
-  submit.disabled = true;
-  id("login-status").textContent = "";
+async function initialize() {
   try {
-    const response = await fetch("/api/session", {
-      method: "POST",
-      headers: { Authorization: "Bearer " + field.value }
-    });
+    const response = await fetch("/api/session");
     if (response.status === 401) {
-      id("login-status").textContent = "KEY 无效。";
+      const loginFailed = new URLSearchParams(location.search).get("login") === "failed";
+      showLogin(loginFailed ? "IAM 登录未完成，请重试。" : "");
       return;
     }
     if (!response.ok) throw new Error();
-    field.value = "";
-    await loadFiles();
+    webDevice = await response.json();
+    showWorkspace();
+    await loadDevices();
+    loadFiles();
+    connectEvents();
   } catch {
-    id("login-status").textContent = "登录失败，请检查连接后重试。";
-  } finally {
-    submit.disabled = false;
+    showLogin("无法读取会话，请重试。");
   }
-});
+}
+
+function connectEvents() {
+  if (!webDevice) return;
+  const endpoint = new URL("/api/events", location.href);
+  endpoint.protocol = location.protocol === "https:" ? "wss:" : "ws:";
+  socket = new WebSocket(endpoint);
+  socket.onmessage = (event) => {
+    const message = JSON.parse(event.data);
+    if (message.type === "ready" || message.type === "file_uploaded") loadFiles();
+  };
+  socket.onclose = () => {
+    socket = null;
+    if (!webDevice) return;
+    reconnectTimer = setTimeout(async () => {
+      try {
+        const response = await fetch("/api/session");
+        if (response.status === 401) {
+          showLogin("会话已结束，请重新登录。");
+          return;
+        }
+      } catch {
+        // The next connection attempt also handles temporary network failures.
+      }
+      connectEvents();
+    }, 4000);
+  };
+}
 
 logout.addEventListener("click", async () => {
   try {
@@ -66,6 +103,88 @@ logout.addEventListener("click", async () => {
     showLogin();
   } catch {
     id("list-status").textContent = "退出失败，请重试。";
+  }
+});
+
+async function loadDevices() {
+  try {
+    const response = await fetch("/api/devices");
+    if (response.status === 401) {
+      showLogin("会话已结束，请重新登录。");
+      return;
+    }
+    if (!response.ok) throw new Error();
+    const result = await response.json();
+    if (!webDevice) return;
+    const selected = target.value;
+    devices = new Map(result.devices.map((device) => [device.id, device]));
+    target.replaceChildren(new Option("请选择接收设备", ""));
+    const rows = [];
+    for (const device of devices.values()) {
+      const row = document.createElement("li");
+      const name = document.createElement("span");
+      const details = document.createElement("small");
+      name.textContent = device.name;
+      details.textContent = device.id;
+      row.append(name, details);
+      rows.push(row);
+      if (!device.is_web) target.add(new Option(device.name, device.id));
+    }
+    id("devices").replaceChildren(...rows);
+    if (devices.has(selected)) target.value = selected;
+    id("device-status").textContent = devices.size === 1 ? "添加其他设备后即可从 Web 发送文件。" : "";
+  } catch {
+    id("device-status").textContent = "读取设备失败，请刷新页面。";
+  }
+}
+
+function hideToken() {
+  id("access-token").value = "";
+  id("token-panel").hidden = true;
+}
+
+deviceForm.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const submit = deviceForm.querySelector("button");
+  const status = id("device-status");
+  submit.disabled = true;
+  try {
+    const response = await fetch("/api/devices", {
+      method: "POST",
+      headers: { ...webRequest, "Content-Type": "application/json" },
+      body: JSON.stringify({ name: id("device-name").value })
+    });
+    if (response.status === 401) {
+      showLogin("会话已结束，请重新登录。");
+      return;
+    }
+    if (response.status === 400) {
+      status.textContent = "请输入有效的设备名称，Web 为系统设备名。";
+      return;
+    }
+    if (!response.ok) throw new Error();
+    const result = await response.json();
+    if (!webDevice) return;
+    deviceForm.reset();
+    id("access-token").value = result.access_token;
+    id("token-panel").hidden = false;
+    await loadDevices();
+  } catch {
+    status.textContent = "添加设备失败，请重试。";
+  } finally {
+    submit.disabled = false;
+  }
+});
+
+id("hide-token").addEventListener("click", hideToken);
+id("copy-token").addEventListener("click", async () => {
+  const field = id("access-token");
+  try {
+    await navigator.clipboard.writeText(field.value);
+    id("device-status").textContent = "已复制 Access Token。";
+  } catch {
+    field.select();
+    id("device-status").textContent = "请手动复制选中的 Access Token。";
   }
 });
 
@@ -82,19 +201,30 @@ function fileRow(file) {
   const row = document.createElement("li");
   const name = document.createElement("span");
   const details = document.createElement("small");
-  const link = document.createElement("a");
   name.textContent = file.name;
-  details.textContent = fileSize(file.size) + " · " + dates.format(new Date(file.uploaded_at));
-  link.href = file.download_url;
-  link.download = file.name;
-  link.textContent = "下载";
-  link.setAttribute("aria-label", "下载 " + file.name);
-  row.append(name, details, link);
+  const received = file.target_device_id === webDevice.id;
+  const peer = devices.get(received ? file.sender_device_id : file.target_device_id);
+  const direction = received ? "来自 " : "发送至 ";
+  details.textContent = [direction + (peer?.name ?? "其他设备"), fileSize(file.size),
+    dates.format(new Date(file.uploaded_at))].join(" · ");
+  row.append(name, details);
+  if (received) {
+    const link = document.createElement("a");
+    link.href = file.download_url;
+    link.download = file.name;
+    link.textContent = "下载";
+    link.setAttribute("aria-label", "下载 " + file.name);
+    row.append(link);
+  }
   return row;
 }
 
 async function loadFiles(append = false) {
-  if (loadingFiles) return;
+  if (!webDevice) return;
+  if (loadingFiles) {
+    if (!append) refreshPending = true;
+    return;
+  }
   loadingFiles = true;
   refresh.disabled = true;
   more.disabled = true;
@@ -103,17 +233,17 @@ async function loadFiles(append = false) {
     const path = append ? "/api/files?before=" + encodeURIComponent(before) : "/api/files";
     const response = await fetch(path);
     if (response.status === 401) {
-      showLogin(workspace.hidden ? "" : "会话已结束，请重新输入 KEY。");
+      showLogin("会话已结束，请重新登录。");
       return;
     }
     if (!response.ok) throw new Error();
     const page = await response.json();
-    showWorkspace();
+    if (!webDevice) return;
     if (!append) list.replaceChildren();
     list.append(...page.files.map(fileRow));
     before = page.next_before;
     more.hidden = before === null;
-    id("list-status").textContent = list.childElementCount ? "" : "还没有上传文件。";
+    id("list-status").textContent = list.childElementCount ? "" : "还没有收发记录。";
   } catch {
     if (workspace.hidden) showLogin("无法读取文件列表，请重试。");
     else id("list-status").textContent = "读取文件列表失败，请重试。";
@@ -122,6 +252,10 @@ async function loadFiles(append = false) {
     refresh.disabled = false;
     more.disabled = false;
     logout.disabled = uploading;
+    if (refreshPending) {
+      refreshPending = false;
+      loadFiles();
+    }
   }
 }
 
@@ -136,6 +270,7 @@ uploadForm.addEventListener("submit", (event) => {
   uploading = true;
   submit.disabled = true;
   fileInput.disabled = true;
+  target.disabled = true;
   logout.disabled = true;
   progress.hidden = false;
   progress.removeAttribute("value");
@@ -151,14 +286,15 @@ uploadForm.addEventListener("submit", (event) => {
     uploading = false;
     submit.disabled = false;
     fileInput.disabled = false;
+    target.disabled = false;
     logout.disabled = loadingFiles;
     progress.hidden = true;
     if (request.status === 201) {
-      uploadForm.reset();
-      status.textContent = "已上传。";
+      fileInput.value = "";
+      status.textContent = "已发送。";
       loadFiles();
     } else if (request.status === 401) {
-      showLogin("会话已结束，请重新输入 KEY。");
+      showLogin("会话已结束，请重新登录。");
     } else if (request.status === 413) {
       status.textContent = "文件超过服务器的上传大小限制。";
     } else {
@@ -168,4 +304,4 @@ uploadForm.addEventListener("submit", (event) => {
   request.send(data);
 });
 
-loadFiles();
+initialize();
