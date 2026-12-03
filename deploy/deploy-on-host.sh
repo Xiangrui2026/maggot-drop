@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-if [[ ! ${SSH_ORIGINAL_COMMAND:-} =~ ^deploy[[:blank:]]([a-f0-9]{40})$ ]]; then
-    echo "Expected: deploy <commit SHA>" >&2
+if [[ ! ${SSH_ORIGINAL_COMMAND:-} =~ ^deploy-image[[:blank:]]([a-f0-9]{40})$ ]]; then
+    echo "Expected: deploy-image <commit SHA> with a Docker image archive on stdin" >&2
     exit 2
 fi
 revision=${BASH_REMATCH[1]}
@@ -22,7 +22,6 @@ previous_revision=$(git rev-parse HEAD)
 git merge-base --is-ancestor "$previous_revision" "$revision"
 previous_container=$(docker compose ps --all --quiet server)
 previous_image=$(docker inspect --format '{{.Image}}' "$previous_container")
-staging=$(mktemp -d /var/tmp/maggotdrop-deploy.XXXXXX)
 candidate="maggotdrop-server:deploy-$revision"
 service_image=maggotdrop-server:latest
 restore=0
@@ -42,7 +41,6 @@ cleanup() {
         fi
     fi
     docker image rm "$candidate" >/dev/null 2>&1 || true
-    rm -rf -- "$staging"
     exit "$result"
 }
 trap cleanup EXIT
@@ -50,8 +48,8 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 trap 'exit 129' HUP
 
-git archive "$revision" | tar -x -C "$staging"
-docker build --progress plain --tag "$candidate" "$staging"
+docker image load --quiet
+test "$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$candidate")" = "$revision"
 restore=1
 git switch --detach "$revision"
 docker compose config --quiet

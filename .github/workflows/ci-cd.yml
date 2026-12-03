@@ -71,7 +71,7 @@ jobs:
       - name: Build and check the container
         shell: bash
         run: |
-          docker compose build
+          docker compose build --build-arg "SOURCE_REVISION=$GITHUB_SHA"
           python3 - <<'PY' | docker compose run --rm -T --no-deps --entrypoint sh server -c 'umask 077; cat > /data/devices.json'
           import hashlib
           import json
@@ -112,6 +112,21 @@ jobs:
             jq --exit-status '.files | length == 1'
           curl --fail-with-body --silent --show-error -H "$outsider" "$base/api/files" |
             jq --exit-status '.files | length == 0'
+      - name: Export the tested production image
+        if: github.ref == 'refs/heads/main' && github.repository == 'Xiangrui2026/maggot-drop'
+        shell: bash
+        run: |
+          image="maggotdrop-server:deploy-$GITHUB_SHA"
+          docker image tag maggotdrop-server:latest "$image"
+          docker image save "$image" | gzip -1 > "$RUNNER_TEMP/maggotdrop-server.tar.gz"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: github.ref == 'refs/heads/main' && github.repository == 'Xiangrui2026/maggot-drop'
+        with:
+          name: maggotdrop-linux-image
+          path: ${{ runner.temp }}/maggotdrop-server.tar.gz
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
       - name: Container logs on failure
         if: failure()
         run: docker compose logs
@@ -133,7 +148,11 @@ jobs:
       group: maggotdrop-production
       cancel-in-progress: false
     steps:
-      - name: Deploy the checked commit
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: maggotdrop-linux-image
+          path: ${{ runner.temp }}/maggotdrop
+      - name: Deploy the tested container image
         shell: bash
         env:
           DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
@@ -148,10 +167,10 @@ jobs:
           trap 'rm -rf "$ssh_dir"' EXIT
           printf '%s\n' "$DEPLOY_SSH_KEY" | tr -d '\r' > "$ssh_dir/key"
           printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > "$ssh_dir/known_hosts"
-          ssh -i "$ssh_dir/key" -o IdentitiesOnly=yes -o BatchMode=yes \
+          ssh -T -i "$ssh_dir/key" -o IdentitiesOnly=yes -o BatchMode=yes \
             -o StrictHostKeyChecking=yes -o "UserKnownHostsFile=$ssh_dir/known_hosts" \
             -o ConnectTimeout=15 -o ServerAliveInterval=30 -o ServerAliveCountMax=3 \
-            "root@$DEPLOY_HOST" "deploy $GITHUB_SHA"
+            "root@$DEPLOY_HOST" "deploy-image $GITHUB_SHA" < "$RUNNER_TEMP/maggotdrop/maggotdrop-server.tar.gz"
       - name: Check the public endpoint
         shell: bash
         run: |

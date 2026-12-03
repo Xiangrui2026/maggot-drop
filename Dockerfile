@@ -19,6 +19,8 @@ RUN apt-get update \
     && useradd --system --uid 10001 --gid maggotdrop --no-create-home maggotdrop \
     && install -d -m 0750 -o maggotdrop -g maggotdrop /data
 COPY --from=build /out/maggotdrop-server /usr/local/bin/maggotdrop-server
+ARG SOURCE_REVISION=unknown
+LABEL org.opencontainers.image.revision=$SOURCE_REVISION
 ENV MAGGOTDROP_BIND=0.0.0.0:3000 \
     MAGGOTDROP_DATA_DIR=/data
 VOLUME ["/data"]

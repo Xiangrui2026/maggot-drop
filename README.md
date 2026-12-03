@@ -50,7 +50,7 @@ docker compose ps
 
 GitHub Actions 会检查发往 `main` 的拉取请求及推送。Linux 作业检查格式、lint 和测试，Windows 作业构建客户端并上传 `maggotdrop-windows` 构建产物，Docker 作业验证设备认证、定向上传和下载权限。
 
-`main` 的提交通过检查后，部署作业会使用 GitHub 的 `production` 环境连接生产服务器。该环境使用 `DEPLOY_HOST`、`DEPLOY_KNOWN_HOSTS` 和 `DEPLOY_SSH_KEY`，SSH 公钥在服务器上只能触发 [部署脚本](deploy/deploy-on-host.sh)。脚本构建已检查的提交，再切换容器并等待健康检查。切换失败时会恢复上一版本的镜像和代码，上传文件保存在原数据卷中。也可从 GitHub Actions 页面手动运行 `main` 的流水线。
+`main` 的提交通过检查后，部署作业会把已通过 Docker 测试的镜像传到生产服务器。GitHub 的 `production` 环境使用 `DEPLOY_HOST`、`DEPLOY_KNOWN_HOSTS` 和 `DEPLOY_SSH_KEY`。服务器将部署脚本安装为 `/usr/local/sbin/maggotdrop-deploy`，并作为专用 SSH 公钥的强制命令。脚本核对镜像中的提交标识，切换容器并等待健康检查。切换失败时会恢复上一版本的镜像和代码，上传文件保存在原数据卷中。也可从 GitHub Actions 页面手动运行 `main` 的流水线。[部署脚本](deploy/deploy-on-host.sh)
 
 ## Windows 客户端
 
